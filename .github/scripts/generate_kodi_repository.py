@@ -8,7 +8,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[2]
-REPOSITORY_URL = "https://quickmic.github.io/e4kng_kodi_repo"
+REPOSITORY_URL = "https://MediaBrowser.github.io/e4kng_kodi_repo"
 REPOSITORIES = {
     "repo": {
         "id": "repository.e4kng_kodi_repo.stable",
