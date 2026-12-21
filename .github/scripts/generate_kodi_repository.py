@@ -4,7 +4,7 @@ import hashlib
 import re
 import shutil
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +34,92 @@ def get_kodi_directories(repository):
             directories.append((int(match.group(1)), directory))
 
     return sorted(directories, key=lambda item: item[0], reverse=True)
+
+
+def version_key(version):
+    """Sort key for Kodi versions: 9 < 10, and 1.0~beta < 1.0 < 1.0+matrix.1."""
+    key = []
+    for token in re.findall(r"\d+|[A-Za-z]+|~", version):
+        if token == "~":
+            key.append((0,))
+        elif token.isdigit():
+            key.append((3, int(token)))
+        else:
+            key.append((2, token.lower()))
+    key.append((1,))
+    return key
+
+
+def read_package(zip_path, expected_id):
+    """Read addon.xml from an add-on ZIP. The top folder may have any name."""
+    name = zip_path.relative_to(ROOT)
+    with zipfile.ZipFile(zip_path) as archive:
+        top_folders = {entry.split("/", 1)[0] for entry in archive.namelist()}
+        if len(top_folders) != 1:
+            raise RuntimeError(f"{name}: ZIP must contain exactly one top-level folder")
+        top = top_folders.pop()
+        if f"{top}/addon.xml" not in archive.namelist():
+            raise RuntimeError(f"{name}: no addon.xml in folder '{top}'")
+        content = archive.read(f"{top}/addon.xml")
+
+    root = ElementTree.fromstring(content)
+    addon_id = root.attrib.get("id")
+    version = root.attrib.get("version", "")
+    if root.tag != "addon" or addon_id != expected_id:
+        raise RuntimeError(f"{name}: add-on id '{addon_id}' does not match folder '{expected_id}'")
+    if not re.fullmatch(r"[A-Za-z0-9.+~_-]+", version):
+        raise RuntimeError(f"{name}: invalid version '{version}'")
+
+    return {"path": zip_path, "top": top, "xml": content, "root": root, "version": version}
+
+
+def sync_addon_from_zip(addon_directory):
+    """Extract addon.xml and artwork from the newest ZIP in an add-on folder."""
+    addon_id = addon_directory.name
+    packages = [read_package(path, addon_id) for path in sorted(addon_directory.glob("*.zip"))]
+    if not packages:
+        return
+
+    # Kodi downloads <id>/<id>-<version>.zip, so enforce exactly that file name.
+    for package in packages:
+        source = package["path"]
+        target = addon_directory / f"{addon_id}-{package['version']}.zip"
+        if source == target:
+            continue
+        if target.exists():
+            if source.read_bytes() != target.read_bytes():
+                raise RuntimeError(
+                    f"{source.relative_to(ROOT)} has the same version as {target.name} "
+                    "but different content. Raise the version or delete one of them."
+                )
+            source.unlink()
+        else:
+            source.rename(target)
+        package["path"] = target
+        print(f"Renamed: {source.name} -> {target.name}")
+
+    newest = max(packages, key=lambda package: version_key(package["version"]))
+    (addon_directory / "addon.xml").write_bytes(newest["xml"])
+
+    with zipfile.ZipFile(newest["path"]) as archive:
+        for asset in newest["root"].findall("./extension/assets/*"):
+            relative = PurePosixPath((asset.text or "").strip())
+            if not relative.parts:
+                continue
+            if relative.is_absolute() or ".." in relative.parts or relative.suffix.lower() not in (
+                ".png", ".jpg", ".jpeg", ".gif"
+            ):
+                print(f"Skipped unsafe asset path: {relative}")
+                continue
+            member = f"{newest['top']}/{relative.as_posix()}"
+            if member not in archive.namelist():
+                print(f"Warning: {newest['path'].name} lacks asset {relative}")
+                continue
+            output = addon_directory / relative
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(archive.read(member))
+
+    print(f"Extracted: {addon_id} {newest['version']}")
 
 
 def get_addon_xml(addon_directory):
@@ -67,6 +153,7 @@ def generate_addons_xml(version_directory):
     )
 
     for addon_directory in addon_directories:
+        sync_addon_from_zip(addon_directory)
         addon_xml = addon_directory / "addon.xml"
         if not addon_xml.is_file():
             continue
@@ -144,33 +231,31 @@ def write_repository_zip(repository_name, configuration, addon_xml):
     zip_path = ROOT / configuration["zip"]
     resources_directory = ROOT / "resources"
 
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        addon_info = zipfile.ZipInfo(f"{repository_id}/addon.xml", (1980, 1, 1, 0, 0, 0))
-        addon_info.compress_type = zipfile.ZIP_DEFLATED
-        addon_info.external_attr = 0o100644 << 16
-        archive.writestr(addon_info, addon_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    # Keep icon and fanart from the existing ZIP; files in resources/ take precedence.
+    resources = {}
+    prefix = f"{repository_id}/resources/"
+    if zip_path.is_file():
+        with zipfile.ZipFile(zip_path) as archive:
+            for name in archive.namelist():
+                if name.startswith(prefix) and not name.endswith("/"):
+                    resources[name[len(prefix):]] = archive.read(name)
+    if resources_directory.is_dir():
+        for path in resources_directory.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                resources[path.relative_to(resources_directory).as_posix()] = path.read_bytes()
 
-        for resource_name in REQUIRED_RESOURCE_FILES:
-            if not (resources_directory / resource_name).is_file():
-                print(f"Not yet included in {zip_path.name}: resources/{resource_name} not found")
+    for resource_name in REQUIRED_RESOURCE_FILES:
+        if resource_name not in resources:
+            print(f"Not included in {zip_path.name}: resources/{resource_name} not found")
 
-        if resources_directory.is_dir():
-            for resource in sorted(
-                (path for path in resources_directory.rglob("*") if path.is_file() and not path.is_symlink()),
-                key=lambda path: path.relative_to(resources_directory).as_posix().casefold()
-            ):
-                relative_path = resource.relative_to(resources_directory).as_posix()
-                resource_info = zipfile.ZipInfo(
-                    f"{repository_id}/resources/{relative_path}", (1980, 1, 1, 0, 0, 0)
-                )
-                resource_info.compress_type = zipfile.ZIP_DEFLATED
-                resource_info.external_attr = 0o100644 << 16
-                archive.writestr(
-                    resource_info,
-                    resource.read_bytes(),
-                    compress_type=zipfile.ZIP_DEFLATED,
-                    compresslevel=9,
-                )
+    files = [(f"{repository_id}/addon.xml", addon_xml.encode("utf-8"))]
+    files.extend((prefix + name, resources[name]) for name in sorted(resources, key=str.casefold))
+
+    with zipfile.ZipFile(zip_path, "w") as archive:
+        for name, data in files:
+            info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
     print(f"Generated: {zip_path.relative_to(ROOT)}")
 
