@@ -22,7 +22,7 @@ permissions:
 
 concurrency:
   group: github-pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   deploy:
@@ -35,6 +35,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref }}
 
       - name: Generate Kodi repository metadata and ZIPs
         run: python3 .github/scripts/generate_kodi_repository.py
@@ -43,9 +45,11 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add repo repo-beta repository.e4kng_kodi_repo-stable.zip repository.e4kng_kodi_repo-beta.zip
+          git add -A repo repo-beta repository.e4kng_kodi_repo-stable.zip repository.e4kng_kodi_repo-beta.zip
           if ! git diff --cached --quiet; then
             git commit -m "Update generated Kodi repository metadata"
+            git pull --rebase
+            git push
           fi
 
       - name: Prepare site
