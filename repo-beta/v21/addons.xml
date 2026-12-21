@@ -110,7 +110,7 @@ Emby para Kodi es la mejor manera de disfrutar del incre&#237;ble motor de repro
         </assets>
     </extension>
 </addon>
-<addon id="plugin.service.emby-next-gen" name="Emby for Kodi Next Gen" version="12.5.4" provider-name="quickmic">
+<addon id="plugin.service.emby-next-gen" name="Emby for Kodi Next Gen" version="12.5.5" provider-name="quickmic">
     <requires>
         <import addon="xbmc.python" version="3.0.1"/>
     </requires>
